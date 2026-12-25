@@ -1,0 +1,904 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 5c2ef37e..969c8e60 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7131,6 +7131,7 @@ dependencies = [
+  "iroh",
+  "iroh-relay",
+  "lz4_flex",
++ "noq-proto",
+  "rustls-pki-types",
+  "same-file",
+  "serde_json",
+diff --git a/crates/vslink/Cargo.toml b/crates/vslink/Cargo.toml
+index 05d3dadd..7dbb9b2d 100644
+--- a/crates/vslink/Cargo.toml
++++ b/crates/vslink/Cargo.toml
+@@ -12,6 +12,8 @@ forza = { workspace = true, default-features = false }
+ bytes.workspace = true
+ getrandom.workspace = true
+ iroh.workspace = true
++# experiment only: Bbr3Config, which iroh does not re-export
++noq-proto = { version = "1.7.0", default-features = false }
+ # the arcade tunnel's stream frames (src/pack.rs): pure Rust, block format only, errors instead of panics on bad input
+ lz4_flex = { version = "0.12.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+ rustls-pki-types = { version = "1", features = ["std"] }
+diff --git a/crates/vslink/examples/congestion.rs b/crates/vslink/examples/congestion.rs
+new file mode 100644
+index 00000000..174df137
+--- /dev/null
++++ b/crates/vslink/examples/congestion.rs
+@@ -0,0 +1,700 @@
++//! Experiment, never merged: the 2005-06 tunnel over a simulated UDP line, Cubic against BBR3.
++//!
++//! `host` (its own process, so its CPU can be read) runs the tunnel's host side and a stand-in for match.exe. The
++//! parent runs the guests and the line. The host's only socket is IPv6 loopback, the guests' are IPv4 loopback and
++//! there is no relay, so neither side can reach the other except through the simulator, which joins the two.
++//!
++//!   congestion copy <file>                                            copy this program out of the build folder
++//!   congestion run <cell> <cubic|bbr3> <window KB|default> <seed> <seconds> <slot> [queue ms]
++//!   congestion proof <cubic|bbr3> <slot>                              drop everything: the tunnel must die
++
++use forza::service::Log;
++use std::collections::VecDeque;
++use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
++use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
++use std::process::{Command, Stdio};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++use std::thread;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++use vslink::naomi::{self, Lab, NaomiConfig, Role};
++
++const FRAME: usize = 7400;
++const RETURN: usize = 444;
++const STEP_US: u64 = 33_367;
++const PORT: u16 = 59000;
++/// IP and UDP headers a datagram has on a real line.
++const HEADERS: usize = 28;
++/// Left out of the numbers after the last guest's first frame.
++const WARM_US: u64 = 5_000_000;
++
++/// Wall clock in microseconds: the two processes share it.
++fn now() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap()
++        .as_micros() as u64
++}
++
++fn nap(us: u64) {
++    thread::sleep(Duration::from_micros(us)); // Windows: a high-resolution timer
++}
++
++struct Rng(u64);
++
++impl Rng {
++    fn new(seed: u64) -> Self {
++        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
++    }
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 >> 12;
++        self.0 ^= self.0 << 25;
++        self.0 ^= self.0 >> 27;
++        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
++    }
++    fn unit(&mut self) -> f64 {
++        (self.next() >> 11) as f64 / (1u64 << 53) as f64
++    }
++}
++
++// ---- the line ----
++
++#[derive(Clone, Copy)]
++struct Cell {
++    guests: usize,
++    /// Host to guests, bytes a second, shared by all guests.
++    rate: f64,
++    one_way_us: u64,
++    /// Each direction, each datagram on its own.
++    loss: f64,
++    stall: bool,
++}
++
++fn cell(name: &str) -> Cell {
++    let c = |guests, rate, rtt_ms: u64, loss, stall| Cell {
++        guests,
++        rate,
++        one_way_us: rtt_ms * 500,
++        loss,
++        stall,
++    };
++    match name {
++        "a" => c(1, 2.5e6, 400, 0.0, false),
++        "b" => c(1, 60e3, 40, 0.0, false),
++        "c" => c(1, 2.5e6, 100, 0.02, false),
++        "c1" => c(1, 2.5e6, 100, 0.01, false),
++        "d" => c(1, 2.5e6, 100, 0.0, true),
++        "e" => c(8, 375e3, 40, 0.0, false),
++        "f" => c(8, 1e6, 100, 0.005, false),
++        "clean" => c(1, 2.5e6, 40, 0.0, false),
++        _ => panic!("cell {name}"),
++    }
++}
++
++const STALL_EVERY: u64 = 5_000_000;
++const STALL: u64 = 500_000;
++
++/// The end of the stall that covers `t`, if one does; stalls start at `from` + n x 5 s.
++fn stall_end(from: u64, t: u64) -> Option<u64> {
++    let into = t.checked_sub(from)? % STALL_EVERY;
++    (into < STALL).then(|| t - into + STALL)
++}
++
++struct Packet {
++    leaves: u64,
++    due: u64,
++    guest: usize,
++    data: Vec<u8>,
++    lost: bool,
++}
++
++struct Line {
++    rate: f64,
++    queue_max: f64,
++    delay: u64,
++    loss: f64,
++    stall_from: Option<u64>,
++    rng: Rng,
++    /// Not yet delivered, in order.
++    sent: VecDeque<Packet>,
++    busy_until: u64,
++}
++
++#[derive(Default)]
++struct Count {
++    offered: AtomicU64,
++    packets: AtomicU64,
++    queue_drops: AtomicU64,
++    lost: AtomicU64,
++    biggest: AtomicU64,
++}
++
++impl Line {
++    fn put(&mut self, guest: usize, data: &[u8], n: &Count) {
++        let t = now();
++        let size = (data.len() + HEADERS) as f64;
++        n.offered.fetch_add(size as u64, Relaxed);
++        n.packets.fetch_add(1, Relaxed);
++        n.biggest.fetch_max(data.len() as u64, Relaxed);
++        let waiting: usize = self
++            .sent
++            .iter()
++            .rev()
++            .take_while(|p| p.leaves > t)
++            .map(|p| p.data.len() + HEADERS)
++            .sum();
++        if waiting as f64 + size > self.queue_max {
++            n.queue_drops.fetch_add(1, Relaxed);
++            return;
++        }
++        let tx = (size / self.rate * 1e6) as u64;
++        let mut leaves = self.busy_until.max(t) + tx;
++        if let Some(end) = self.stall_from.and_then(|f| stall_end(f, leaves)) {
++            leaves = end + tx;
++        }
++        self.busy_until = leaves;
++        let lost = self.rng.unit() < self.loss;
++        n.lost.fetch_add(lost.into(), Relaxed);
++        self.sent.push_back(Packet {
++            leaves,
++            due: leaves + self.delay,
++            guest,
++            data: data.to_vec(),
++            lost,
++        });
++    }
++}
++
++struct Sim {
++    dial: Vec<SocketAddr>,
++    down: Arc<Count>,
++    up: Arc<Count>,
++    cut: Arc<AtomicBool>,
++}
++
++fn udp(addr: SocketAddr) -> Arc<UdpSocket> {
++    let s = UdpSocket::bind(addr).unwrap();
++    let r = socket2::SockRef::from(&s);
++    r.set_recv_buffer_size(4 << 20).unwrap();
++    r.set_send_buffer_size(4 << 20).unwrap();
++    Arc::new(s)
++}
++
++fn sim(
++    c: Cell,
++    seed: u64,
++    queue_ms: Option<f64>,
++    host: SocketAddr,
++    stall_from: Option<u64>,
++) -> Sim {
++    let line = |rate: f64, seed: u64| {
++        Arc::new(Mutex::new(Line {
++            rate,
++            queue_max: match queue_ms {
++                Some(ms) => rate * ms / 1e3,
++                None => (rate * 0.3).clamp(24e3, 300e3),
++            },
++            delay: c.one_way_us,
++            loss: c.loss,
++            stall_from,
++            rng: Rng::new(seed),
++            sent: VecDeque::new(),
++            busy_until: 0,
++        }))
++    };
++    let (down, up) = (line(c.rate, seed * 2 + 1), line(12.5e6, seed * 2 + 2));
++    let cut = Arc::new(AtomicBool::new(false));
++    let (nd, nu) = (Arc::<Count>::default(), Arc::<Count>::default());
++    let to_guest: Vec<_> = (0..c.guests)
++        .map(|_| udp((Ipv4Addr::LOCALHOST, 0).into()))
++        .collect();
++    let to_host: Vec<_> = (0..c.guests)
++        .map(|_| udp((Ipv6Addr::LOCALHOST, 0).into()))
++        .collect();
++    let peers: Arc<Mutex<Vec<Option<SocketAddr>>>> = Arc::new(Mutex::new(vec![None; c.guests]));
++    for i in 0..c.guests {
++        let (s, l, n, p) = (to_guest[i].clone(), up.clone(), nu.clone(), peers.clone());
++        thread::spawn(move || {
++            let mut b = vec![0u8; 65536];
++            loop {
++                if let Ok((len, from)) = s.recv_from(&mut b) {
++                    p.lock().unwrap()[i] = Some(from);
++                    l.lock().unwrap().put(i, &b[..len], &n);
++                }
++            }
++        });
++        let (s, l, n) = (to_host[i].clone(), down.clone(), nd.clone());
++        thread::spawn(move || {
++            let mut b = vec![0u8; 65536];
++            loop {
++                if let Ok((len, from)) = s.recv_from(&mut b) {
++                    assert_eq!(from, host);
++                    l.lock().unwrap().put(i, &b[..len], &n);
++                }
++            }
++        });
++    }
++    let dial = to_guest.iter().map(|s| s.local_addr().unwrap()).collect();
++    for (line, socks, is_down) in [(down, to_guest, true), (up, to_host, false)] {
++        let (cut, peers) = (cut.clone(), peers.clone());
++        thread::spawn(move || {
++            loop {
++                loop {
++                    let p = {
++                        let mut l = line.lock().unwrap();
++                        match l.sent.front() {
++                            Some(p) if p.due <= now() => l.sent.pop_front().unwrap(),
++                            _ => break,
++                        }
++                    };
++                    if p.lost || cut.load(Relaxed) {
++                        continue;
++                    }
++                    let to = if is_down {
++                        peers.lock().unwrap()[p.guest]
++                    } else {
++                        Some(host)
++                    };
++                    if let Some(to) = to {
++                        let _ = socks[p.guest].send_to(&p.data, to);
++                    }
++                }
++                nap(500);
++            }
++        });
++    }
++    Sim {
++        dial,
++        down: nd,
++        up: nu,
++        cut,
++    }
++}
++
++// ---- host process: the tunnel and the stand-in match ----
++
++/// The window argument: KB, or "default".
++fn window(arg: &str) -> Option<u32> {
++    (arg != "default").then(|| arg.parse::<u32>().unwrap() * 1024)
++}
++
++fn logger(tag: String) -> (Log, Arc<Mutex<Vec<String>>>) {
++    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
++    let l = lines.clone();
++    let log: Log = Arc::new(move |s| {
++        eprintln!("[{tag}] {s}");
++        l.lock().unwrap().push(s.to_owned());
++    });
++    (log, lines)
++}
++
++fn config(role: Role, tag: String, lab: Lab, idle: u64) -> (NaomiConfig, Arc<Mutex<Vec<String>>>) {
++    let (log, lines) = logger(tag);
++    let mut cfg = NaomiConfig::public(role, "unused".into(), log);
++    let mut key = [0u8; 32];
++    getrandom::fill(&mut key).unwrap();
++    cfg.secret = Some(naomi::SecretKey::from_bytes(&key));
++    cfg.idle = Duration::from_secs(idle);
++    cfg.lab = Some(lab);
++    (cfg, lines)
++}
++
++#[cfg(windows)]
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetCurrentProcess() -> *mut core::ffi::c_void;
++    fn QueryProcessCycleTime(process: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
++}
++
++#[cfg(windows)]
++#[link(name = "winmm")]
++unsafe extern "system" {
++    fn timeBeginPeriod(ms: u32) -> u32;
++}
++
++/// With LAB_FINE_TIMER set: 1 ms timers in this process in place of Windows' 15.6 ms.
++fn fine_timer() {
++    #[cfg(windows)]
++    if std::env::var_os("LAB_FINE_TIMER").is_some() {
++        // SAFETY: a plain call; the setting ends with the process
++        assert_eq!(unsafe { timeBeginPeriod(1) }, 0);
++    }
++}
++
++/// The CPU cycles this process has used (GetProcessTimes counts 15.6 ms ticks and misses short work).
++fn cycles() -> u64 {
++    let mut n = 0;
++    #[cfg(windows)]
++    {
++        // SAFETY: this process's own handle and a valid out pointer
++        let ok = unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut n) };
++        assert_ne!(ok, 0);
++    }
++    n
++}
++
++/// Cycles in a microsecond of one busy core.
++fn cycles_per_us() -> f64 {
++    let (t, c) = (now(), cycles());
++    while now() < t + 200_000 {}
++    (cycles() - c) as f64 / (now() - t) as f64
++}
++
++struct Player {
++    tcp: TcpStream,
++    /// The rest of a frame the socket did not take whole.
++    rest: Vec<u8>,
++}
++
++/// match.exe's sending: every step one frame for all players, on non-blocking sockets. A begun frame is always
++/// finished; while it is not, new frames are skipped for that player.
++fn stand_in_match(listener: TcpListener, seed: u64) {
++    listener.set_nonblocking(true).unwrap();
++    let mut rng = Rng::new(seed + 1000);
++    let mut frame = vec![0u8; FRAME];
++    for b in &mut frame {
++        *b = rng.next() as u8;
++    }
++    let mut players: Vec<Player> = Vec::new();
++    let mut sink = vec![0u8; 65536];
++    let mut next = now();
++    for step in 0..u32::MAX {
++        while let Ok((tcp, _)) = listener.accept() {
++            tcp.set_nonblocking(true).unwrap();
++            players.push(Player {
++                tcp,
++                rest: Vec::new(),
++            });
++        }
++        // 37 of each 115 bytes are new in each frame, which lz4 turns into about 37 %
++        for part in frame[16..].chunks_mut(115) {
++            for b in part.iter_mut().take(37) {
++                *b = rng.next() as u8;
++            }
++        }
++        frame[..4].copy_from_slice(&(FRAME as u32).to_le_bytes());
++        frame[4..8].copy_from_slice(&step.to_le_bytes());
++        frame[8..16].copy_from_slice(&now().to_le_bytes());
++        players.retain_mut(|p| {
++            while matches!(p.tcp.read(&mut sink), Ok(n) if n > 0) {}
++            if p.rest.is_empty() {
++                p.rest.extend_from_slice(&frame);
++            }
++            send(p)
++        });
++        next += STEP_US;
++        match next.checked_sub(now()) {
++            Some(wait) => nap(wait),
++            None => next = now(),
++        }
++    }
++}
++
++/// False when the connection is gone.
++fn send(p: &mut Player) -> bool {
++    while !p.rest.is_empty() {
++        match p.tcp.write(&p.rest) {
++            Ok(n) => {
++                p.rest.drain(..n);
++            }
++            Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
++            Err(_) => return false,
++        }
++    }
++    true
++}
++
++fn server_ip(slot: u8) -> Ipv4Addr {
++    Ipv4Addr::new(127, 1, slot, 1)
++}
++
++/// host <cc> <window> <seed> <slot> <udp port> <idle s>: prints its id, then its CPU time for each line on stdin.
++fn host(a: &[String]) {
++    let per_us = cycles_per_us();
++    let slot: u8 = a[3].parse().unwrap();
++    let lab = Lab {
++        bbr3: a[0] == "bbr3",
++        window: window(&a[1]),
++        bind: (Ipv6Addr::LOCALHOST, a[4].parse().unwrap()).into(),
++        dial: None,
++    };
++    let listener = TcpListener::bind((server_ip(slot), PORT)).unwrap();
++    let (mut cfg, _) = config(
++        Role::Host,
++        format!("host {slot}"),
++        lab,
++        a[5].parse().unwrap(),
++    );
++    cfg.server = server_ip(slot);
++    let link = naomi::spawn(cfg).unwrap();
++    println!("{}", naomi::id_text(&link.id));
++    let seed = a[2].parse().unwrap();
++    thread::spawn(move || stand_in_match(listener, seed));
++    for line in std::io::stdin().lines() {
++        if line.is_err() {
++            break;
++        }
++        println!("{}", (cycles() as f64 / per_us) as u64);
++    }
++    drop(link);
++}
++
++// ---- the parent: guests, line, numbers ----
++
++#[derive(Clone, Copy)]
++struct Got {
++    at: u64,
++    made: u64,
++    step: u32,
++}
++
++/// The stand-in game: reads whole frames, answers each with one packet.
++fn guest(addr: SocketAddr, got: Arc<Mutex<Vec<Got>>>) {
++    let mut c = TcpStream::connect(addr).unwrap();
++    c.set_nodelay(true).unwrap();
++    let mut b = vec![0u8; FRAME];
++    let mut answer = [7u8; RETURN];
++    let mut last = 0;
++    while c.read_exact(&mut b).is_ok() {
++        let at = now();
++        assert_eq!(b[..4], (FRAME as u32).to_le_bytes());
++        let step = u32::from_le_bytes(b[4..8].try_into().unwrap());
++        let made = u64::from_le_bytes(b[8..16].try_into().unwrap());
++        assert!(step > last || last == 0, "step {step} after {last}");
++        last = step;
++        got.lock().unwrap().push(Got { at, made, step });
++        answer[4..16].copy_from_slice(&b[4..16]);
++        if c.write_all(&answer).is_err() {
++            break;
++        }
++    }
++}
++
++struct Rig {
++    child: std::process::Child,
++    out: BufReader<std::process::ChildStdout>,
++    links: Vec<(naomi::NaomiLink, Arc<Mutex<Vec<String>>>)>,
++    got: Vec<Arc<Mutex<Vec<Got>>>>,
++    sim: Sim,
++    stall_from: Option<u64>,
++}
++
++impl Rig {
++    fn start(
++        c: Cell,
++        cc: &str,
++        win: &str,
++        seed: u64,
++        slot: u8,
++        queue: Option<f64>,
++        idle: u64,
++    ) -> Rig {
++        let port = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
++            .unwrap()
++            .local_addr()
++            .unwrap()
++            .port();
++        let mut child = Command::new(std::env::current_exe().unwrap())
++            .args(["host", cc, win])
++            .args([
++                seed.to_string(),
++                slot.to_string(),
++                port.to_string(),
++                idle.to_string(),
++            ])
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()
++            .unwrap();
++        let mut out = BufReader::new(child.stdout.take().unwrap());
++        let mut id = String::new();
++        out.read_line(&mut id).unwrap();
++        let id = naomi::parse_id(id.trim()).unwrap();
++        let host = (Ipv6Addr::LOCALHOST, port).into();
++        // the first stall comes after the guests are in; its phase differs from seed to seed
++        let stall_from = c.stall.then(|| now() + 4_000_000 + seed * 700_000);
++        let sim = sim(c, seed, queue, host, stall_from);
++        let mut links = Vec::new();
++        let mut got = Vec::new();
++        for (i, dial) in sim.dial.iter().enumerate() {
++            let seat = i as u8 + 1;
++            let lab = Lab {
++                bbr3: cc == "bbr3",
++                window: window(win),
++                bind: (Ipv4Addr::LOCALHOST, 0).into(),
++                dial: Some(*dial),
++            };
++            let (mut cfg, lines) = config(
++                Role::Join { host: id, seat },
++                format!("guest {slot}.{seat}"),
++                lab,
++                idle,
++            );
++            cfg.local = Ipv4Addr::new(127, 1, slot, 10 + seat);
++            let addr = SocketAddrV4::new(cfg.local, PORT).into();
++            links.push((naomi::spawn(cfg).unwrap(), lines));
++            let g: Arc<Mutex<Vec<Got>>> = Arc::default();
++            got.push(g.clone());
++            thread::spawn(move || guest(addr, g));
++        }
++        let limit = now() + 20_000_000;
++        while got.iter().any(|g| g.lock().unwrap().is_empty()) {
++            assert!(now() < limit, "no frame in 20 s");
++            nap(1000);
++        }
++        Rig {
++            child,
++            out,
++            links,
++            got,
++            sim,
++            stall_from,
++        }
++    }
++
++    fn host_cpu(&mut self) -> u64 {
++        let stdin = self.child.stdin.as_mut().unwrap();
++        stdin.write_all(b"cpu\n").unwrap();
++        let mut s = String::new();
++        self.out.read_line(&mut s).unwrap();
++        s.trim().parse().unwrap()
++    }
++
++    fn stop(mut self) {
++        self.links.clear();
++        drop(self.child.stdin.take());
++        let _ = self.child.wait();
++    }
++}
++
++fn at(sorted: &[f64], q: f64) -> f64 {
++    sorted[((sorted.len() - 1) as f64 * q).round() as usize]
++}
++
++fn run(a: &[String]) {
++    let c = cell(&a[0]);
++    let (seed, secs): (u64, u64) = (a[3].parse().unwrap(), a[4].parse().unwrap());
++    let queue = a.get(6).map(|q| q.parse().unwrap());
++    let mut rig = Rig::start(c, &a[1], &a[2], seed, a[5].parse().unwrap(), queue, 60);
++    nap(WARM_US);
++    let counts = |s: &Sim| {
++        [
++            s.down.offered.load(Relaxed),
++            s.up.offered.load(Relaxed),
++            s.down.packets.load(Relaxed),
++            s.down.queue_drops.load(Relaxed),
++            s.down.lost.load(Relaxed),
++        ]
++    };
++    let (from, cpu0, n0) = (now(), rig.host_cpu(), counts(&rig.sim));
++    nap(secs * 1_000_000);
++    let (to, cpu1, n1) = (now(), rig.host_cpu(), counts(&rig.sim));
++    let len = (to - from) as f64 / 1e6;
++    let mut ages = Vec::new();
++    let (mut fps, mut gap, mut skipped, mut steps) = (Vec::new(), 0u64, 0u64, 0u64);
++    let mut back = Vec::new();
++    for g in &rig.got {
++        let g: Vec<Got> = g.lock().unwrap().clone();
++        let w: Vec<Got> = g
++            .iter()
++            .copied()
++            .filter(|x| (from..to).contains(&x.at))
++            .collect();
++        fps.push(w.len() as f64 / len);
++        ages.extend(w.iter().map(|x| x.at.saturating_sub(x.made) as f64 / 1e3));
++        let mut last = from;
++        for x in w.iter().map(|x| x.at).chain([to]) {
++            gap = gap.max(x - last);
++            last = x;
++        }
++        if let (Some(a), Some(b)) = (w.first(), w.last()) {
++            steps += u64::from(b.step - a.step) + 1;
++            skipped += u64::from(b.step - a.step) + 1 - w.len() as u64;
++        }
++        // after each stall: until the last frame older than normal (one way + 100 ms), in the time to the next stall
++        let mut end = rig.stall_from.map(|s| s + STALL);
++        while let Some(e) = end.filter(|e| e + STALL_EVERY - STALL < to) {
++            if e > from {
++                let next = e + STALL_EVERY - STALL;
++                let late = w
++                    .iter()
++                    .rfind(|x| (e..next).contains(&x.at) && x.at - x.made > c.one_way_us + 100_000);
++                back.push(late.map_or(0.0, |x| (x.at - e) as f64 / 1e3));
++            }
++            end = Some(e + STALL_EVERY);
++        }
++    }
++    ages.sort_by(f64::total_cmp);
++    back.sort_by(f64::total_cmp);
++    let mean = fps.iter().sum::<f64>() / fps.len() as f64;
++    let least = fps.iter().copied().fold(f64::MAX, f64::min);
++    let d: Vec<f64> = (0..5).map(|i| (n1[i] - n0[i]) as f64).collect();
++    println!(
++        "{}\t{}\t{}\t{seed}\t{}\tfps {mean:.2}\tleast {least:.2}\tage {:.0} {:.0} {:.0}\tgap {:.0}\tback {:.0} {:.0}\tdown_kBps {:.1}\tup_kBps {:.1}\tqdrop% {:.2}\tlost% {:.2}\tskip% {:.1}\tcpu% {:.2}\tmax_udp {}",
++        a[0],
++        a[1],
++        a[2],
++        a.get(6).map_or("-", |s| s),
++        at(&ages, 0.5),
++        at(&ages, 0.95),
++        at(&ages, 1.0),
++        gap as f64 / 1e3,
++        if back.is_empty() { 0.0 } else { at(&back, 0.5) },
++        if back.is_empty() { 0.0 } else { at(&back, 1.0) },
++        d[0] / len / 1e3,
++        d[1] / len / 1e3,
++        d[3] / d[2] * 100.0,
++        d[4] / d[2] * 100.0,
++        skipped as f64 / steps.max(1) as f64 * 100.0,
++        (cpu1 - cpu0) as f64 / 1e4 / len,
++        rig.sim.down.biggest.load(Relaxed),
++    );
++    rig.stop();
++}
++
++fn proof(a: &[String]) {
++    let rig = Rig::start(
++        cell("clean"),
++        &a[0],
++        "48",
++        1,
++        a[1].parse().unwrap(),
++        None,
++        6,
++    );
++    nap(15_000_000);
++    let frames = rig.got[0].lock().unwrap().len();
++    println!("line open 15 s: {frames} frames");
++    assert!(frames > 400);
++    rig.sim.cut.store(true, Relaxed);
++    let cut = now();
++    nap(30_000_000);
++    let after = rig.got[0]
++        .lock()
++        .unwrap()
++        .iter()
++        .filter(|g| g.at > cut + 50_000)
++        .count();
++    let lines = rig.links[0].1.lock().unwrap().clone();
++    let down = lines.iter().find(|l| l.contains("link to the host down"));
++    println!(
++        "everything dropped for 30 s (idle limit 6 s): {after} frames later than 50 ms after the cut; guest log: {down:?}"
++    );
++    assert!(after == 0 && down.is_some());
++    println!("PROOF OK: the tunnel died with the simulator");
++    rig.stop();
++}
++
++fn main() {
++    fine_timer();
++    let a: Vec<String> = std::env::args().skip(1).collect();
++    match a[0].as_str() {
++        "copy" => {
++            std::fs::copy(std::env::current_exe().unwrap(), &a[1]).unwrap();
++        }
++        "host" => host(&a[1..]),
++        "run" => run(&a[1..]),
++        "proof" => proof(&a[1..]),
++        x => panic!("{x}?"),
++    }
++}
+diff --git a/crates/vslink/src/naomi.rs b/crates/vslink/src/naomi.rs
+index 7aa2b8ca..bd8ffdbd 100644
+--- a/crates/vslink/src/naomi.rs
++++ b/crates/vslink/src/naomi.rs
+@@ -132,6 +132,17 @@ pub enum Verdict {
+     NoAnswer,
+ }
+ 
++/// Experiment only (examples/congestion.rs): one UDP address and no relay, so a line simulator carries all traffic.
++#[derive(Clone, Copy, Debug)]
++pub struct Lab {
++    pub bbr3: bool,
++    /// The stream receive window, with an 8 KB match socket buffer; None = today's defaults for both.
++    pub window: Option<u32>,
++    pub bind: SocketAddr,
++    /// Join: the simulator's address, dialled in place of the relays.
++    pub dial: Option<SocketAddr>,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Role {
+     /// The server tree's PC: guests dial this endpoint.
+@@ -175,6 +186,8 @@ pub struct NaomiConfig {
+     /// Join: how long a broken link may stay down before [`NaomiLink::host_lost`] ([`LOST_AFTER`] in play; tests
+     /// shorten it).
+     pub lost_after: Duration,
++    /// Experiment only.
++    pub lab: Option<Lab>,
+ }
+ 
+ impl NaomiConfig {
+@@ -197,6 +210,7 @@ impl NaomiConfig {
+             projector: true,
+             idle: IDLE,
+             lost_after: LOST_AFTER,
++            lab: None,
+         }
+     }
+ 
+@@ -240,6 +254,7 @@ struct Sh {
+     /// Host: whether each seat's 10703 listener bound at startup (a failed seat stays unusable).
+     usable: [bool; MAX_GUESTS],
+     server: Ipv4Addr,
++    small_window: bool,
+     on_seat: Option<SeatHook>,
+     admit: Option<Admit>,
+     max: u8,
+@@ -637,7 +652,13 @@ impl Sh {
+             let _ = qw.shutdown().await;
+             return;
+         }
+-        match connect_from(guest_ip(seat), SocketAddrV4::new(self.server, port).into()).await {
++        match connect_from(
++            guest_ip(seat),
++            SocketAddrV4::new(self.server, port).into(),
++            self.small_window,
++        )
++        .await
++        {
+             Ok(tcp) => {
+                 let _ = tcp.set_nodelay(true);
+                 (self.log)(&format!("guest {who}: port {port} connection"));
+@@ -739,13 +760,16 @@ async fn refusal(conn: &Connection, seat: u8, fallback: String) -> String {
+ 
+ /// Host: a TCP connection to `dst` from a socket bound to `src` port 0 (no SO_REUSEADDR): the server tree sees the
+ /// guest's own loopback address as the peer.
+-async fn connect_from(src: Ipv4Addr, dst: SocketAddr) -> io::Result<TcpStream> {
++async fn connect_from(src: Ipv4Addr, dst: SocketAddr, small: bool) -> io::Result<TcpStream> {
+     let socket = socket2::Socket::new(
+         socket2::Domain::IPV4,
+         socket2::Type::STREAM,
+         Some(socket2::Protocol::TCP),
+     )?;
+     socket.set_nonblocking(true)?;
++    if small {
++        socket.set_recv_buffer_size(8 * 1024)?;
++    }
+     let bind = SocketAddr::from((src, 0));
+     socket.bind(&bind.into())?;
+     let stream: std::net::TcpStream = socket.into();
+@@ -979,7 +1003,7 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+         ));
+     }
+     let relay = dial_relays(&cfg.relay);
+-    let transport = QuicTransportConfig::builder()
++    let mut transport = QuicTransportConfig::builder()
+         .keep_alive_interval(KEEP_ALIVE.min(cfg.idle / 3))
+         .max_idle_timeout(Some(
+             IdleTimeout::try_from(cfg.idle).map_err(io::Error::other)?,
+@@ -988,27 +1012,45 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_STREAMS as u32 + 1))
+         .max_concurrent_uni_streams(VarInt::from_u32(0))
+         .datagram_receive_buffer_size(None)
+-        .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+-        .build();
++        .receive_window(VarInt::from_u32(RECEIVE_WINDOW));
++    if let Some(window) = cfg.lab.and_then(|l| l.window) {
++        transport = transport.stream_receive_window(VarInt::from_u32(window));
++    }
++    if cfg.lab.is_some_and(|l| l.bbr3) {
++        transport = transport
++            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()));
++    }
+     let mut b = Endpoint::builder(presets::Minimal)
+         .secret_key(match cfg.secret {
+             Some(key) => key,
+             None => load_key(&cfg.key)?,
+         })
+-        .relay_mode(RelayMode::Custom(cfg.relay.clone()))
++        .relay_mode(if cfg.lab.is_some() {
++            RelayMode::Disabled
++        } else {
++            RelayMode::Custom(cfg.relay.clone())
++        })
+         .clear_address_lookup()
+         .alpns(vec![ALPN.to_vec()])
+-        .transport_config(transport);
++        .transport_config(transport.build());
+     if let Some(ca) = cfg.ca {
+         b = b.ca_tls_config(ca);
+     }
+     if cfg.relay_only {
+         b = b.clear_ip_transports();
+     }
++    if let Some(lab) = cfg.lab {
++        b = b
++            .clear_ip_transports()
++            .bind_addr(lab.bind)
++            .map_err(io::Error::other)?;
++    }
+     let ep = b.bind().await.map_err(io::Error::other)?;
+     let mut usable = [false; MAX_GUESTS];
+     let mut host_listeners = Vec::new();
+-    if matches!(role, Role::Host) {
++    if cfg.lab.is_some() {
++        usable = [true; MAX_GUESTS]; // no 10703 listeners: several lab hosts run side by side
++    } else if matches!(role, Role::Host) {
+         for seat in 1..=MAX_GUESTS as u8 {
+             let addr = SocketAddrV4::new(guest_ip(seat), REVERSE_PORT);
+             match TcpListener::bind(addr).await {
+@@ -1029,6 +1071,7 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+         seats: Mutex::new(std::array::from_fn(|_| None)),
+         usable,
+         server: cfg.server,
++        small_window: cfg.lab.is_some_and(|l| l.window.is_some()),
+         on_seat,
+         admit: cfg.admit.clone(),
+         max: cfg.max.clamp(1, MAX_GUESTS as u8),
+@@ -1045,8 +1088,10 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+         },
+         if cfg.relay_only { ", relay only" } else { "" }
+     );
+-    let (ep, log) = (sh.ep.clone(), sh.log.clone());
+-    tokio::spawn(async move { home_or_fall_back(&ep, &fallback, FALLBACK_AFTER, &log).await });
++    if cfg.lab.is_none() {
++        let (ep, log) = (sh.ep.clone(), sh.log.clone());
++        tokio::spawn(async move { home_or_fall_back(&ep, &fallback, FALLBACK_AFTER, &log).await });
++    }
+     if !sh.delay.is_zero() {
+         (sh.log)(&format!(
+             "test delay: {} ms more each way on this side (VSLINK_DELAY_MS)",
+@@ -1081,7 +1126,10 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+             }
+             let pk = PublicKey::from_bytes(&host_id).map_err(io::Error::other)?;
+             let join = Arc::new(Join {
+-                host: relay_addr(pk, &sh.relay),
++                host: match cfg.lab.and_then(|l| l.dial) {
++                    Some(sim) => EndpointAddr::new(pk).with_ip_addr(sim),
++                    None => relay_addr(pk, &sh.relay),
++                },
+                 sh: sh.clone(),
+                 link: watch::channel(None).0,
+                 lost_after: cfg.lost_after,

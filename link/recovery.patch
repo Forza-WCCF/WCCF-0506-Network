@@ -1,0 +1,448 @@
+diff --git a/crates/vslink/src/bin/wccf0506-link.rs b/crates/vslink/src/bin/wccf0506-link.rs
+index b2a6c8d8..95f75d69 100644
+--- a/crates/vslink/src/bin/wccf0506-link.rs
++++ b/crates/vslink/src/bin/wccf0506-link.rs
+@@ -806,6 +806,10 @@ fn join_game(args: &[String]) -> Result<(), String> {
+     };
+     let mut cfg = NaomiConfig::public(role, key, log.clone());
+     apply_relay(&mut cfg, args).map_err(|e| game_error(ErrorCode::Usage, e))?;
++    // A guest can stay on the relay when the direct path repeatedly stalls.
++    if std::env::var("VSLINK_RELAY_ONLY").as_deref() == Ok("1") {
++        cfg.use_nearby_relay();
++    }
+     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
+     // on its own thread: a host that does not answer holds it for 20 s and more, and a stop must not wait for that
+     let (tx, rx) = mpsc::channel();
+diff --git a/crates/vslink/src/naomi.rs b/crates/vslink/src/naomi.rs
+index acfcd65c..e030456b 100644
+--- a/crates/vslink/src/naomi.rs
++++ b/crates/vslink/src/naomi.rs
+@@ -156,8 +156,9 @@ pub struct NaomiConfig {
+     pub relay: RelayMap,
+     /// Trust for the relay's TLS certificate; None = the embedded web PKI roots.
+     pub ca: Option<CaTlsConfig>,
+-    /// No direct paths: everything through the relay (tests).
++    /// No direct paths: everything through the relay.
+     pub relay_only: bool,
++    stream_receive_window: u32,
+     /// The endpoint's secret key file, made on first use (the id stays the same across runs).
+     pub key: PathBuf,
+     /// Used in place of the key file (a room host's id is new at each start).
+@@ -187,6 +188,12 @@ pub struct NaomiConfig {
+ }
+ 
+ impl NaomiConfig {
++    /// Guest trial for nearby relays. Limit stale data after a stall at the cost of long-distance throughput.
++    pub fn use_nearby_relay(&mut self) {
++        self.relay_only = true;
++        self.stream_receive_window = 16 * 1024;
++    }
++
+     /// What the CLI runs: `net::public_relays` (n0's as the fallback), direct paths allowed, no delay.
+     pub fn public(role: Role, key: PathBuf, log: Log) -> Self {
+         NaomiConfig {
+@@ -194,6 +201,7 @@ impl NaomiConfig {
+             relay: public_relays(),
+             ca: None,
+             relay_only: false,
++            stream_receive_window: STREAM_RECEIVE_WINDOW,
+             key,
+             secret: None,
+             log,
+@@ -338,6 +346,13 @@ fn delay_queue(delay: Duration) -> (mpsc::Sender<Chunk>, mpsc::Receiver<Chunk>)
+     mpsc::channel(if delay.is_zero() { 1 } else { DELAY_QUEUE })
+ }
+ 
++#[derive(Default)]
++struct Traffic {
++    read: AtomicUsize,
++    written: AtomicUsize,
++    writing: AtomicBool,
++}
++
+ /// Runs `read`, which queues chunks, and writes each to `w` at its arrival time plus `delay`, in order. After the
+ /// reader ends the queued chunks still go out; a failed write drops the reader. Then shuts `w` down and returns the
+ /// bytes written.
+@@ -345,6 +360,7 @@ async fn deliver<W: AsyncWrite + Unpin>(
+     read: impl Future<Output = ()>,
+     mut rx: mpsc::Receiver<Chunk>,
+     w: &mut W,
++    traffic: &Traffic,
+     delay: Duration,
+ ) -> u64 {
+     let mut written = 0;
+@@ -354,9 +370,13 @@ async fn deliver<W: AsyncWrite + Unpin>(
+                 if !delay.is_zero() {
+                     sleep_until(at + delay).await;
+                 }
+-                if w.write_all(&chunk).await.is_err() {
++                traffic.writing.store(true, Ordering::Relaxed);
++                let result = w.write_all(&chunk).await;
++                traffic.writing.store(false, Ordering::Relaxed);
++                if result.is_err() {
+                     break;
+                 }
++                traffic.written.fetch_add(chunk.len(), Ordering::Relaxed);
+                 written += chunk.len() as u64;
+             }
+         };
+@@ -370,32 +390,38 @@ async fn deliver<W: AsyncWrite + Unpin>(
+     written
+ }
+ 
+-async fn tcp_to_stream(mut tcp: OwnedReadHalf, mut qw: SendStream, delay: Duration) -> (u64, u64) {
++async fn tcp_to_stream(
++    mut tcp: OwnedReadHalf,
++    mut qw: SendStream,
++    delay: Duration,
++    traffic: &Traffic,
++) -> (u64, u64) {
+     let (tx, rx) = delay_queue(delay);
+     let mut raw = 0u64;
+     let read = async {
+         let tx = tx; // dropped when reading ends, which ends the writer once the queue is empty
+         let mut packer = Packer::default();
+         let mut buf = vec![0u8; crate::pack::MAX_RAW];
+-        loop {
++        // Leave backpressure on the game socket instead of holding an extra packed chunk.
++        while let Ok(slot) = tx.reserve().await {
+             let n = match tcp.read(&mut buf).await {
+                 Ok(0) | Err(_) => break,
+                 Ok(n) => n,
+             };
++            traffic.read.fetch_add(n, Ordering::Relaxed);
+             raw += n as u64;
+             let frame = packer.pack(&buf[..n]);
+-            if tx.send((Instant::now(), frame)).await.is_err() {
+-                break;
+-            }
++            slot.send((Instant::now(), frame));
+         }
+     };
+-    let wire = deliver(read, rx, &mut qw, delay).await;
++    let wire = deliver(read, rx, &mut qw, traffic, delay).await;
+     (raw, wire)
+ }
+ 
+ async fn stream_to_tcp(
+     mut qr: RecvStream,
+     mut tcp: OwnedWriteHalf,
++    traffic: &Traffic,
+     delay: Duration,
+     what: &str,
+     log: &Log,
+@@ -407,6 +433,7 @@ async fn stream_to_tcp(
+         loop {
+             match unpacker.next(&mut qr).await {
+                 Ok(Some(chunk)) => {
++                    traffic.read.fetch_add(chunk.len(), Ordering::Relaxed);
+                     if tx.send((Instant::now(), chunk)).await.is_err() {
+                         break;
+                     }
+@@ -421,7 +448,7 @@ async fn stream_to_tcp(
+             }
+         }
+     };
+-    let raw = deliver(read, rx, &mut tcp, delay).await;
++    let raw = deliver(read, rx, &mut tcp, traffic, delay).await;
+     (unpacker.wire, raw)
+ }
+ 
+@@ -433,12 +460,58 @@ async fn splice(
+     delay: Duration,
+     what: String,
+     log: Log,
++    monitor: Option<&Connection>,
+ ) {
+     let (tr, tw) = tcp.into_split();
+-    let (out, inn) = tokio::join!(
+-        tcp_to_stream(tr, qw, delay),
+-        stream_to_tcp(qr, tw, delay, &what, &log)
+-    );
++    let (tx, rx) = (Traffic::default(), Traffic::default());
++    let copy = async {
++        tokio::join!(
++            tcp_to_stream(tr, qw, delay, &tx),
++            stream_to_tcp(qr, tw, &rx, delay, &what, &log)
++        )
++    };
++    let (out, inn) = if let Some(conn) = monitor {
++        tokio::pin!(copy);
++        let mut tick = interval(Duration::from_secs(1));
++        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
++        tick.tick().await;
++        loop {
++            tokio::select! {
++                result = &mut copy => break result,
++                _ = tick.tick() => {}
++            }
++            let bytes = |n: &AtomicUsize| n.swap(0, Ordering::Relaxed);
++            let path = conn
++                .paths()
++                .iter()
++                .find(|p| p.is_selected())
++                .map(|p| {
++                    let stats = p.stats();
++                    let kind = if p.is_relay() { "relay" } else { "direct" };
++                    format!(
++                        "{kind} rtt_ms={} lost_total={}",
++                        stats.rtt.as_millis(),
++                        stats.lost_packets
++                    )
++                })
++                .unwrap_or_default();
++            let ms = std::time::SystemTime::now()
++                .duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_millis();
++            log(&format!(
++                "{what} t_ms={ms} tcp_read={} quic_write={} decoded={} tcp_write={} quic_pending={} tcp_pending={} {path}",
++                bytes(&tx.read),
++                bytes(&tx.written),
++                bytes(&rx.read),
++                bytes(&rx.written),
++                tx.writing.load(Ordering::Relaxed),
++                rx.writing.load(Ordering::Relaxed)
++            ));
++        }
++    } else {
++        copy.await
++    };
+     log(&format!(
+         "{what} closed ({} bytes out, {} in)",
+         out.0, inn.1
+@@ -608,7 +681,10 @@ impl Sh {
+                         let _ = qw.shutdown().await;
+                         continue;
+                     }
+-                    tasks.spawn(self.clone().guest_stream(qw, qr, who.clone(), seat));
++                    tasks.spawn(
++                        self.clone()
++                            .guest_stream(qw, qr, who.clone(), seat, conn.clone()),
++                    );
+                 }
+                 Err(e) => {
+                     let why = conn
+@@ -630,6 +706,7 @@ impl Sh {
+         mut qr: RecvStream,
+         who: String,
+         seat: u8,
++        conn: Connection,
+     ) {
+         let port = match read_port(&mut qr).await {
+             Ok(port) => port,
+@@ -657,6 +734,7 @@ impl Sh {
+                     self.delay,
+                     format!("guest {who}: port {port} connection"),
+                     self.log.clone(),
++                    MATCH_PORTS.contains(&port).then_some(&conn),
+                 )
+                 .await;
+             }
+@@ -712,6 +790,7 @@ impl Sh {
+                                     me.delay,
+                                     format!("guest {who}: {REVERSE_PORT} connection"),
+                                     me.log.clone(),
++                                    None,
+                                 )
+                                 .await;
+                             }
+@@ -918,6 +997,7 @@ impl Join {
+                             me.sh.delay,
+                             format!("host: {REVERSE_PORT} connection"),
+                             me.sh.log.clone(),
++                            None,
+                         )
+                         .await;
+                     }
+@@ -959,6 +1039,7 @@ impl Join {
+                                 me.sh.delay,
+                                 format!("port {port} connection"),
+                                 me.sh.log.clone(),
++                                MATCH_PORTS.contains(&port).then_some(&conn),
+                             )
+                             .await;
+                         } else {
+@@ -1001,7 +1082,7 @@ async fn start(cfg: NaomiConfig, lost: Arc<AtomicBool>) -> io::Result<Started> {
+         .max_concurrent_uni_streams(VarInt::from_u32(0))
+         .datagram_receive_buffer_size(None)
+         .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+-        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
++        .stream_receive_window(VarInt::from_u32(cfg.stream_receive_window))
+         .build();
+     let mut b = Endpoint::builder(presets::Minimal)
+         .secret_key(match cfg.secret {
+diff --git a/crates/vslink/tests/naomi.rs b/crates/vslink/tests/naomi.rs
+index dcb28b0a..9ad23a6a 100644
+--- a/crates/vslink/tests/naomi.rs
++++ b/crates/vslink/tests/naomi.rs
+@@ -126,6 +126,7 @@ impl Echo {
+             while !flag.load(Ordering::Relaxed) {
+                 match listener.accept() {
+                     Ok((mut c, peer)) => {
++                        c.set_nonblocking(false).unwrap();
+                         seen.lock().unwrap().push(peer.ip());
+                         thread::spawn(move || {
+                             let mut b = [0u8; 4096];
+diff --git a/crates/vslink/tests/naomi_queue.rs b/crates/vslink/tests/naomi_queue.rs
+index 17cab431..1ec49a08 100644
+--- a/crates/vslink/tests/naomi_queue.rs
++++ b/crates/vslink/tests/naomi_queue.rs
+@@ -474,9 +474,10 @@ fn config(
+ struct Pair {
+     _host: naomi::NaomiLink,
+     _join: naomi::NaomiLink,
++    join_lines: Lines,
+ }
+ 
+-fn spawn_pair(proxy: &Proxy, dir: &Path, host_server: Ipv4Addr) -> Pair {
++fn spawn_pair(proxy: &Proxy, dir: &Path, nearby: bool) -> Pair {
+     let map = common::relay_map_via(proxy.addr);
+     let (host_log, host_lines) = logger("host");
+     let host = naomi::spawn(config(
+@@ -484,12 +485,12 @@ fn spawn_pair(proxy: &Proxy, dir: &Path, host_server: Ipv4Addr) -> Pair {
+         Role::Host,
+         dir.join("host.key"),
+         host_log,
+-        host_server,
++        HOST_SERVER,
+         Ipv4Addr::LOCALHOST,
+     ))
+     .unwrap();
+-    let (join_log, _join_lines) = logger("join");
+-    let join = naomi::spawn(config(
++    let (join_log, join_lines) = logger("join");
++    let mut guest = config(
+         map,
+         Role::Join {
+             host: host.id,
+@@ -499,8 +500,11 @@ fn spawn_pair(proxy: &Proxy, dir: &Path, host_server: Ipv4Addr) -> Pair {
+         join_log,
+         Ipv4Addr::LOCALHOST,
+         Ipv4Addr::LOCALHOST,
+-    ))
+-    .unwrap();
++    );
++    if nearby {
++        guest.use_nearby_relay();
++    }
++    let join = naomi::spawn(guest).unwrap();
+     wait_logged(
+         &host_lines,
+         &format!("guest {} -> 127.0.0.11", naomi::id_text(&join.id)),
+@@ -508,6 +512,7 @@ fn spawn_pair(proxy: &Proxy, dir: &Path, host_server: Ipv4Addr) -> Pair {
+     Pair {
+         _host: host,
+         _join: join,
++        join_lines,
+     }
+ }
+ 
+@@ -545,7 +550,7 @@ fn slow_line_bounds_age_and_skips_whole_frames() {
+ 
+     let frames: u32 = 300; // 10 s
+     let match_srv = Match::start(MATCH_SERVER, frames);
+-    let pair = spawn_pair(&proxy, &dir, HOST_SERVER);
++    let pair = spawn_pair(&proxy, &dir, false);
+     let reader = thread::spawn(move || read_frames(GUEST_FORWARD, Duration::from_secs(25)));
+     let (got, errors) = reader.join().unwrap();
+     let skipped = match_srv.finish();
+@@ -608,7 +613,7 @@ fn full_rate_at_400_ms_round_trip() {
+ 
+     let frames: u32 = 180; // 6 s
+     let match_srv = Match::start(MATCH_SERVER, frames);
+-    let pair = spawn_pair(&proxy, &dir, HOST_SERVER);
++    let pair = spawn_pair(&proxy, &dir, false);
+     let reader = thread::spawn(move || read_frames(GUEST_FORWARD, Duration::from_secs(25)));
+     let (got, errors) = reader.join().unwrap();
+     let skipped = match_srv.finish();
+@@ -659,6 +664,15 @@ fn full_rate_at_400_ms_round_trip() {
+ /// within the slow-line bound.
+ #[test]
+ fn age_recovers_within_two_seconds_after_a_stall() {
++    recovery_after_pause(500, false);
++}
++
++#[test]
++fn match_recovers_after_four_seconds_offline() {
++    recovery_after_pause(4000, true);
++}
++
++fn recovery_after_pause(pause_ms: u32, nearby: bool) {
+     let _lock = lock_fixed_ports();
+     let dir = temp_dir("stall");
+     let relay = common::relay("stall");
+@@ -666,10 +680,10 @@ fn age_recovers_within_two_seconds_after_a_stall() {
+     let proxy = Proxy::start(relay.https, line.clone());
+     let rtt = 4 * SMALL_HOP;
+ 
+-    let frames: u32 = 375; // 12.5 s
++    let frames = 360 + pause_ms * 30 / 1000;
+     let match_srv = Match::start(MATCH_SERVER, frames);
+     let start_ms = match_srv.start_ms.clone();
+-    let pair = spawn_pair(&proxy, &dir, HOST_SERVER);
++    let pair = spawn_pair(&proxy, &dir, nearby);
+     let reader = thread::spawn(move || read_frames(GUEST_FORWARD, Duration::from_secs(25)));
+ 
+     let started = Instant::now();
+@@ -682,22 +696,21 @@ fn age_recovers_within_two_seconds_after_a_stall() {
+     }
+     let t0 = start_ms.load(Ordering::Relaxed);
+     let wait_until = |ms: u64| thread::sleep(Duration::from_millis(ms.saturating_sub(unix_ms())));
+-    // stalls the line for 0.5 s; the Unix ms of the stall and of the resume
+-    let stall = || {
++    let stall = |ms| {
+         let stall_ms = unix_ms();
+         line.paused.store(true, Ordering::Relaxed);
+-        thread::sleep(Duration::from_millis(500));
++        thread::sleep(Duration::from_millis(ms));
+         let resumed_ms = unix_ms();
+         line.paused.store(false, Ordering::Relaxed);
+         (stall_ms, resumed_ms)
+     };
+     wait_until(t0 + 2000);
+-    let (stall_ms, resumed_ms) = stall();
++    let (stall_ms, resumed_ms) = stall(u64::from(pause_ms));
+     wait_until(resumed_ms + 3000);
+     let slow_ms = unix_ms();
+     line.rate.store(SLOW_RATE, Ordering::Relaxed);
+     wait_until(slow_ms + 1500);
+-    let (_, slow_resumed_ms) = stall();
++    let (_, slow_resumed_ms) = stall(500);
+ 
+     let (got, errors) = reader.join().unwrap();
+     let skipped = match_srv.finish();
+@@ -713,6 +726,8 @@ fn age_recovers_within_two_seconds_after_a_stall() {
+         assert!(!v.is_empty(), "no frames between {from} and {to}");
+         (v[v.len() / 2], v[v.len() - 1])
+     };
++    assert!(logged(&pair.join_lines, "port 59000 connection t_ms="));
++    assert!(logged(&pair.join_lines, "relay rtt_ms="));
+     let (normal, _) = ages(stall_ms - 1000, stall_ms);
+     let (_, peak) = ages(resumed_ms, slow_ms);
+     let (settled, _) = ages(resumed_ms + 2000, slow_ms);
+diff --git a/crates/vslink/tests/naomi_room.rs b/crates/vslink/tests/naomi_room.rs
+index 0145b894..4b5ad079 100644
+--- a/crates/vslink/tests/naomi_room.rs
++++ b/crates/vslink/tests/naomi_room.rs
+@@ -441,11 +441,19 @@ fn join_binary_by_room_and_by_code_round_trip_and_release() {
+     assert_eq!(seats(&s), 0, "the stop released the seat");
+ 
+     let key2 = s.dir.join("guest2.key");
+-    let mut guest = ChildProc::spawn(join_command(&s, &game, &key2, &["--code", &s.code]));
++    let mut command = join_command(&s, &game, &key2, &["--code", &s.code]);
++    command.env("VSLINK_RELAY_ONLY", "1");
++    let mut guest = ChildProc::spawn(command);
+     let ready = guest.next_event(Duration::from_secs(30));
+     assert_eq!(ready["event"], "ready", "{ready}");
+     assert_eq!(ready["node"], 11, "{ready}");
+     echo_at(Ipv4Addr::LOCALHOST, b"by-code");
++    let log = fs::read_to_string(s.dir.join("wccf0506-link.log")).unwrap();
++    let join = log.rsplit_once("wccf0506 join").unwrap().1;
++    assert!(
++        join.lines().next().unwrap().contains("relay only"),
++        "{join}"
++    );
+     guest.close_stdin();
+     let stopped = guest.next_event(Duration::from_secs(30));
+     assert_eq!(stopped["event"], "stopped", "{stopped}");

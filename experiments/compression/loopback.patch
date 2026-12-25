@@ -1,0 +1,62 @@
+diff --git a/crates/vslink/src/bin/wccf0506-link.rs b/crates/vslink/src/bin/wccf0506-link.rs
+index 61d2e8a7..7983c70f 100644
+--- a/crates/vslink/src/bin/wccf0506-link.rs
++++ b/crates/vslink/src/bin/wccf0506-link.rs
+@@ -44,7 +44,7 @@ use forza::service::Log;
+ use serde_json::json;
+ use std::fs::{File, OpenOptions};
+ use std::io::{ErrorKind, Read, Seek, Write};
+-use std::net::SocketAddr;
++use std::net::{Ipv4Addr, SocketAddr};
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, ExitCode, Stdio};
+ use std::sync::atomic::{AtomicBool, Ordering};
+@@ -146,6 +146,13 @@ fn delay_knob(v: Option<&str>) -> Duration {
+     Duration::from_millis(ms.unwrap_or(0))
+ }
+ 
++/// `VSLINK_TEST_SERVER_IP` (tests only): the address the host's tunnel reaches the servers at, a 127.x.x.x address (a
++/// recording proxy); anything else is none.
++fn server_ip_knob(v: Option<&str>) -> Option<Ipv4Addr> {
++    v.and_then(|s| s.trim().parse::<Ipv4Addr>().ok())
++        .filter(Ipv4Addr::is_loopback)
++}
++
+ /// Applies `--relay-url` and, when given, `--relay-ca FILE` (a self-hosted relay's CA certificate PEM).
+ fn apply_relay(cfg: &mut NaomiConfig, args: &[String]) -> Result<(), String> {
+     if let Some(url) = value(args, "--relay-url") {
+@@ -585,6 +592,9 @@ fn host_game(args: &[String]) -> Result<(), String> {
+     let mut cfg = NaomiConfig::public(Role::Host, key, log.clone());
+     apply_relay(&mut cfg, args).map_err(|e| game_error(ErrorCode::Usage, e))?;
+     cfg.delay = delay_knob(std::env::var("VSLINK_DELAY_MS").ok().as_deref()) / 2;
++    if let Some(ip) = server_ip_knob(std::env::var("VSLINK_TEST_SERVER_IP").ok().as_deref()) {
++        cfg.server = ip;
++    }
+     cfg.on_seat = Some(seat_hook());
+     cfg.secret = Some(secret);
+     cfg.max = max;
+@@ -918,6 +928,24 @@ fn run(args: &[String]) -> Result<(), String> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn server_ip_knob_takes_only_loopback() {
++        assert_eq!(
++            server_ip_knob(Some("127.0.0.2")),
++            Some(Ipv4Addr::new(127, 0, 0, 2))
++        );
++        for bad in [
++            None,
++            Some(""),
++            Some("192.168.1.2"),
++            Some("0.0.0.0"),
++            Some("::1"),
++            Some("x"),
++        ] {
++            assert_eq!(server_ip_knob(bad), None);
++        }
++    }
++
+     #[test]
+     fn delay_knob_takes_only_0_to_2000_ms() {
+         assert_eq!(delay_knob(None), Duration::ZERO);

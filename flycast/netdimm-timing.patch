@@ -1,0 +1,33 @@
+--- a/core/hw/naomi/netdimm.cpp
++++ b/core/hw/naomi/netdimm.cpp
+@@ -612,6 +612,12 @@
+ {
+ 	while (!serverQueue.empty())
+ 	{
++		// The command registers belong to the game until it acknowledges the interrupt.
++		if (wccf && (SB_ISTEXT & 8))
++		{
++			NOTICE_LOG(NAOMI, "DIMM test: deferred server request, command %04x", dimm_command);
++			return POLL_CYCLES;
++		}
+ 		switch (serverQueue.pop())
+ 		{
+ 		case ControlRead:
+@@ -782,7 +788,7 @@
+ 		return isBusy() ? POLL_CYCLES : SH4_MAIN_CLOCK;
+ 	}
+ 	if (SB_ISTEXT & 8)	// holly_EXP_PCI
+-		return SH4_MAIN_CLOCK;
++		return wccf ? POLL_CYCLES : SH4_MAIN_CLOCK;
+ 
+ 	// regularly peek the test request address
+ 	peek<u32>(0xc01fc08);
+@@ -855,7 +861,7 @@
+ 	switch (cmd)
+ 	{
+ 	case 0xf:	// startup
+-		NOTICE_LOG(NAOMI, "NetDIMM startup");
++		NOTICE_LOG(NAOMI, "NetDIMM startup (guest timing test 1)");
+ 		// bit 16,17: dimm0 size (none, 128, 256, 512)
+ 		// bit 18,19: dimm1 size
+ 		// bit 27: dhcp done? needed for wccf, else stops on Waiting DHCP offer
