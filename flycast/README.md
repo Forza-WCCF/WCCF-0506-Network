@@ -1,6 +1,6 @@
 # Flycast changes for WCCF 2005–06
 
-These two source patches apply independently to [Flycast at b763392e](https://github.com/flyinghead/flycast/tree/b763392ea8b10ceb9a379719d55c0d7bf11a2457). They use the existing Flycast WCCF and NetDIMM code. The card field, game files, server programs and network link are separate components.
+These two source patches apply independently to [Flycast at fca27f0a](https://github.com/flyinghead/flycast/tree/fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc). They use the existing Flycast WCCF and NetDIMM code. The card field, game files, server programs and network link are separate components.
 
 ## Apply from a clean Flycast checkout
 
@@ -13,7 +13,7 @@ git rev-parse HEAD
 git apply --check "$patches\online-fast-forward.patch" "$patches\netdimm-timing.patch"
 ```
 
-Check that the revision is `b763392ea8b10ceb9a379719d55c0d7bf11a2457` and that the check succeeds. Apply either patch or both, then build Flycast with its own build instructions.
+Check that the revision is `fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc` and that the check succeeds. Apply either patch or both, then build Flycast with its own build instructions.
 
 ```powershell
 git apply "$patches\online-fast-forward.patch"

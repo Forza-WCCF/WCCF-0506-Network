@@ -14,7 +14,7 @@ programs, emulator binaries, keys, logs, saves, recordings or captures are inclu
 |---|---|
 | `sample/` | C# launcher sample: `OnlineLink.cs` runs `wccf0506-link.exe` and turns its JSON lines into events; `OnlineSample.cs` hosts or joins from a console; `FakeLink.cs` and 19 offline tests. See `sample/README.md`. |
 | `sample/events-EN.md`, `sample/events-IT.md` | Event and error text guides for a launcher, in English and Italian. |
-| `flycast/` | Two source patches for Flycast at `b763392ea8b10ceb9a379719d55c0d7bf11a2457`, plus `test_pending.py`; GPL-2.0-or-later, see `flycast/LICENSE` and `flycast/README.md`. |
+| `flycast/` | Two source patches for Flycast at `fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc`, plus `test_pending.py`; GPL-2.0-or-later, see `flycast/LICENSE` and `flycast/README.md`. |
 | `link/recovery.patch` | Local Forza-WCCF change for the 2005–06 match-stall mitigation: queue-space backpressure before reading another TCP chunk, once-per-second match traffic logs, and opt-in `VSLINK_RELAY_ONLY=1` guest relay with a 16 KiB stream window. |
 | `experiments/congestion/` | Simulated UDP line experiment (Cubic against BBR3) and its 54 result rows: `matrix48.tsv` and `fine48.tsv`. No game run. |
 | `experiments/compression/` | Loopback TCP recording proxy, recording format, compression comparison tool and a synthetic self-test. |
@@ -30,8 +30,8 @@ Each Forza-WCCF patch is an independent experiment or change and expects the com
 | `experiments/compression/loopback.patch` | `8e8d349825193cae2c4724aee93b139b905a9def` |
 
 The Flycast patches apply to Flycast at
-`b763392ea8b10ceb9a379719d55c0d7bf11a2457`
-([tree](https://github.com/flyinghead/flycast/tree/b763392ea8b10ceb9a379719d55c0d7bf11a2457)).
+`fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc`
+([tree](https://github.com/flyinghead/flycast/tree/fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc)).
 
 Check a patch before applying it:
 
@@ -59,7 +59,7 @@ launcher. `sample/events-EN.md` and `sample/events-IT.md` list the events and er
 
 ## Flycast patches
 
-From a clean Flycast checkout at `b763392ea8b10ceb9a379719d55c0d7bf11a2457`, with the patch
+From a clean Flycast checkout at `fca27f0acddac84e997ecf4bfb2e6e12a8df8ecc`, with the patch
 directory saved beforehand:
 
 ```powershell

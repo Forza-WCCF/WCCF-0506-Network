@@ -1,6 +1,6 @@
 --- a/core/input/gamepad_device.cpp
 +++ b/core/input/gamepad_device.cpp
-@@ -103,7 +103,8 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
+@@ -109,7 +109,8 @@ bool GamepadDevice::handleButtonInput(int port, DreamcastKey key, bool pressed)
  			break;
  		case EMU_BTN_FFORWARD:
  			if (pressed && !gui_is_open())
